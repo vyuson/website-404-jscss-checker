@@ -20,8 +20,14 @@ Flow (mirrors your nodes):
 15) Send Slack alert if broken assets found (via webhook).
 
 Usage:
-  python sitemap_asset_checker.py --site https://christmaslighthanging.ca/ \
-      --page-limit 1 --asset-limit 3 --delay-seconds 2 --concurrency 5
+  # Check full site (default: unlimited pages/assets, batch_size=20):
+  python sitemap_asset_checker.py --site https://christmaslighthanging.ca/
+  
+  # For testing, limit to first few pages:
+  python sitemap_asset_checker.py --site https://christmaslighthanging.ca/ --page-limit 5
+  
+  # Adjust rate limiting (lower batch-size or increase delay if getting rate-limited):
+  python sitemap_asset_checker.py --site https://christmaslighthanging.ca/ --batch-size 10 --delay-seconds 3
 
 Env:
   SLACK_WEBHOOK_URL=... (optional; if set, alerts go to Slack)
@@ -54,16 +60,30 @@ RETRY_STATUSES = {429, 500, 502, 503, 504}
 @dataclass
 class Config:
     site: str
-    page_limit: int = 1
-    asset_limit: int = 3
+    page_limit: int = 0  # 0 = unlimited
+    asset_limit: int = 0  # 0 = unlimited
     delay_seconds: float = 2.0
     concurrency: int = 5
-    batch_size: int = 1  # mirror SplitInBatches=1
+    batch_size: int = 20  # Process 20 assets per batch (good balance of speed and being respectful)
     sitemap_path: Optional[str] = None  # if you want to override (e.g., /page-sitemap.xml)
     send_all_failures_one_message: bool = True  # single Slack message per page
 
 def is_probably_sitemap(url: str) -> bool:
     return url.endswith(".xml") and "sitemap" in url
+
+def is_html_page(url: str) -> bool:
+    """Filter out non-HTML resources like images, PDFs, etc."""
+    path = urlparse(url).path.lower()
+    # Skip common non-HTML extensions
+    skip_extensions = (
+        '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico',  # images
+        '.pdf', '.zip', '.tar', '.gz',  # documents/archives
+        '.mp4', '.mov', '.avi', '.webm',  # videos
+        '.mp3', '.wav', '.ogg',  # audio
+        '.xml', '.txt', '.json',  # data files
+        '.css', '.js',  # already assets, not pages
+    )
+    return not path.endswith(skip_extensions)
 
 def to_sitemap_url(base_url: str, explicit_path: Optional[str]) -> str:
     if explicit_path:
@@ -235,8 +255,14 @@ async def gather_pages_from_sitemap(cfg: Config, client: httpx.AsyncClient) -> L
                 continue
             p, _ = parse_sitemap(xml)
             all_pages.extend(p)
-        return all_pages
-    return pages
+        # Filter out non-HTML pages (images, PDFs, etc.)
+        filtered = [url for url in all_pages if is_html_page(url)]
+        print(f"[INFO] Filtered {len(all_pages)} URLs -> {len(filtered)} HTML pages (skipped {len(all_pages) - len(filtered)} non-HTML resources)")
+        return filtered
+    # Filter out non-HTML pages (images, PDFs, etc.)
+    filtered = [url for url in pages if is_html_page(url)]
+    print(f"[INFO] Filtered {len(pages)} URLs -> {len(filtered)} HTML pages (skipped {len(pages) - len(filtered)} non-HTML resources)")
+    return filtered
 
 async def process(cfg: Config) -> int:
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "*/*"}
@@ -312,11 +338,11 @@ async def process(cfg: Config) -> int:
 def parse_args(argv: Optional[List[str]] = None) -> Config:
     p = argparse.ArgumentParser(description="Check CSS/JS assets from a site's sitemap pages.")
     p.add_argument("--site", required=True, help="Base site URL (e.g., https://example.com/)")
-    p.add_argument("--page-limit", type=int, default=1, help="Limit number of pages to process")
-    p.add_argument("--asset-limit", type=int, default=3, help="Limit number of assets per page")
+    p.add_argument("--page-limit", type=int, default=0, help="Limit number of pages to process (0 = unlimited)")
+    p.add_argument("--asset-limit", type=int, default=0, help="Limit number of assets per page (0 = unlimited)")
     p.add_argument("--delay-seconds", type=float, default=2.0, help="Delay between asset batches (seconds)")
     p.add_argument("--concurrency", type=int, default=5, help="Concurrent asset checks within a batch")
-    p.add_argument("--batch-size", type=int, default=1, help="Asset batch size (mirrors SplitInBatches)")
+    p.add_argument("--batch-size", type=int, default=20, help="Asset batch size - checks this many assets before delay")
     p.add_argument("--sitemap-path", type=str, default=None, help="Override sitemap path (e.g., /page-sitemap.xml)")
     args = p.parse_args(argv)
 
