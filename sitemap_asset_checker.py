@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""
+Sitemap CSS/JS asset checker (Python version of your n8n flow)
+
+Flow (mirrors your nodes):
+1) Manual trigger via CLI.
+2) Set website URL (--site).
+3) Fetch XML sitemap (handles both page sitemap and index sitemap).
+4) Parse XML -> JSON-like Python structures.
+5) Extract page URLs.
+6) Limit page count (--page-limit).
+7) Loop over pages (batch size 1 by default to mirror SplitInBatches).
+8) Fetch HTML of each page.
+9) Extract CSS/JS links with CSS selectors.
+10) Normalize/deduplicate/classify assets.
+11) Limit asset count (--asset-limit).
+12) Check HTTP status of each asset (HEAD with GET fallback).
+13) Wait between batches (--delay-seconds) to avoid overloading servers.
+14) Filter to non-200s (e.g., 404).
+15) Send Slack alert if broken assets found (via webhook).
+
+Usage:
+  python sitemap_asset_checker.py --site https://christmaslighthanging.ca/ \
+      --page-limit 1 --asset-limit 3 --delay-seconds 2 --concurrency 5
+
+Env:
+  SLACK_WEBHOOK_URL=... (optional; if set, alerts go to Slack)
+
+Install:
+  pip install -r requirements.txt
+"""
+
+from __future__ import annotations
+import asyncio
+import json
+import os
+import sys
+import time
+import traceback
+from dataclasses import dataclass
+from typing import Iterable, List, Optional, Set, Tuple
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+import xml.etree.ElementTree as ET
+import argparse
+
+DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; AssetChecker/1.0; +https://example.com/bot)"
+TIMEOUT = 20.0  # seconds
+RETRIES = 2
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+@dataclass
+class Config:
+    site: str
+    page_limit: int = 1
+    asset_limit: int = 3
+    delay_seconds: float = 2.0
+    concurrency: int = 5
+    batch_size: int = 1  # mirror SplitInBatches=1
+    sitemap_path: Optional[str] = None  # if you want to override (e.g., /page-sitemap.xml)
+    send_all_failures_one_message: bool = True  # single Slack message per page
+
+def is_probably_sitemap(url: str) -> bool:
+    return url.endswith(".xml") and "sitemap" in url
+
+def to_sitemap_url(base_url: str, explicit_path: Optional[str]) -> str:
+    if explicit_path:
+        return urljoin(base_url, explicit_path)
+    # Try common locations
+    for candidate in ("/sitemap.xml", "/page-sitemap.xml"):
+        test = urljoin(base_url, candidate)
+        # We can't HEAD synchronously; just return the first; we'll handle 404 later.
+        return test
+
+async def fetch_text(client: httpx.AsyncClient, url: str) -> Tuple[Optional[str], Optional[int], Optional[str]]:
+    """
+    Return (text, status, final_url) or (None, status, final_url on error) if HTTP error.
+    """
+    for attempt in range(RETRIES + 1):
+        try:
+            r = await client.get(url, timeout=TIMEOUT, follow_redirects=True)
+            if r.status_code in RETRY_STATUSES and attempt < RETRIES:
+                await asyncio.sleep(1.0 * (attempt + 1))
+                continue
+            if r.status_code >= 400:
+                return None, r.status_code, str(r.url)
+            return r.text, r.status_code, str(r.url)
+        except httpx.HTTPError:
+            if attempt < RETRIES:
+                await asyncio.sleep(1.0 * (attempt + 1))
+                continue
+            return None, None, None
+
+async def head_or_get(client: httpx.AsyncClient, url: str) -> Tuple[int, str]:
+    """
+    HEAD an asset; fallback to GET if HEAD not allowed or returns 405/403.
+    Returns (status_code, final_url).
+    """
+    for attempt in range(RETRIES + 1):
+        try:
+            r = await client.request("HEAD", url, timeout=TIMEOUT, follow_redirects=True)
+            status = r.status_code
+            final_url = str(r.url)
+            if status in {405, 403}:
+                r = await client.request("GET", url, timeout=TIMEOUT, follow_redirects=True)
+                status = r.status_code
+                final_url = str(r.url)
+            if status in RETRY_STATUSES and attempt < RETRIES:
+                await asyncio.sleep(1.0 * (attempt + 1))
+                continue
+            return status, final_url
+        except httpx.HTTPError:
+            if attempt < RETRIES:
+                await asyncio.sleep(1.0 * (attempt + 1))
+                continue
+            return 0, url
+
+def parse_sitemap(xml_text: str) -> Tuple[List[str], List[str]]:
+    """
+    Returns (page_urls, index_urls)
+    - If it's a sitemap index, page URLs may be empty but index_urls will have child sitemaps.
+    - If it's a urlset, page_urls will contain URLs.
+    """
+    page_urls: List[str] = []
+    index_urls: List[str] = []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return page_urls, index_urls
+
+    # Namespaces in sitemaps are common; ignore namespace by stripping.
+    def strip_ns(tag: str) -> str:
+        return tag.split("}", 1)[1] if "}" in tag else tag
+
+    tag = strip_ns(root.tag)
+    if tag == "sitemapindex":
+        for sm in root.findall(".//"):
+            if strip_ns(sm.tag) == "loc" and sm.text:
+                index_urls.append(sm.text.strip())
+    elif tag == "urlset":
+        for u in root.findall(".//"):
+            if strip_ns(u.tag) == "loc" and u.text:
+                page_urls.append(u.text.strip())
+    return page_urls, index_urls
+
+def extract_assets_from_html(html: str, base_url: str) -> Tuple[Set[str], Set[str]]:
+    """
+    Returns (css_urls, js_urls) normalized and absolute.
+    """
+    soup = BeautifulSoup(html, "lxml")
+    css: Set[str] = set()
+    js: Set[str] = set()
+
+    # <link rel="stylesheet" href="...">
+    for link in soup.select('link[rel="stylesheet"][href]'):
+        href = link.get("href")
+        if href:
+            css.add(urljoin(base_url, href))
+
+    # <script src="...">
+    for script in soup.select("script[src]"):
+        src = script.get("src")
+        if src:
+            js.add(urljoin(base_url, src))
+
+    # Optional: basic @import inside <style> tags (simple heuristic)
+    for style in soup.find_all("style"):
+        txt = style.get_text() or ""
+        # naive pattern for url('...') inside @import
+        for part in txt.split("url(")[1:]:
+            url_part = part.split(")", 1)[0].strip(" '\"")
+            if url_part.endswith(".css"):
+                css.add(urljoin(base_url, url_part))
+
+    return css, js
+
+def classify_asset(url: str) -> str:
+    path = urlparse(url).path.lower()
+    if path.endswith(".css"):
+        return "css"
+    if path.endswith(".js"):
+        return "js"
+    # fallback: infer from query or path segments (lightweight)
+    if ".css" in path:
+        return "css?"
+    if ".js" in path:
+        return "js?"
+    return "other"
+
+async def check_assets(assets: List[str], concurrency: int, client: httpx.AsyncClient) -> List[Tuple[str, int, str]]:
+    sem = asyncio.Semaphore(concurrency)
+    results: List[Tuple[str, int, str]] = []
+
+    async def worker(url: str):
+        async with sem:
+            status, final_url = await head_or_get(client, url)
+            results.append((url, status, final_url))
+
+    await asyncio.gather(*(worker(u) for u in assets))
+    return results
+
+def chunked(iterable: Iterable, n: int) -> Iterable[List]:
+    it = iter(iterable)
+    while True:
+        chunk = list()
+        try:
+            for _ in range(n):
+                chunk.append(next(it))
+        except StopIteration:
+            if chunk:
+                yield chunk
+            break
+        yield chunk
+
+async def send_slack_alert(webhook: str, text: str) -> None:
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        await client.post(webhook, json={"text": text})
+
+async def gather_pages_from_sitemap(cfg: Config, client: httpx.AsyncClient) -> List[str]:
+    sitemap_url = to_sitemap_url(cfg.site, cfg.sitemap_path)
+    xml_text, status, final_url = await fetch_text(client, sitemap_url)
+    if not xml_text:
+        print(f"[WARN] Failed to fetch sitemap: {sitemap_url} (status={status})", file=sys.stderr)
+        return []
+
+    pages, index_urls = parse_sitemap(xml_text)
+    if not pages and index_urls:
+        # handle index: fetch each child sitemap and collect pages
+        all_pages: List[str] = []
+        for sm in index_urls:
+            xml, s, fu = await fetch_text(client, sm)
+            if not xml:
+                continue
+            p, _ = parse_sitemap(xml)
+            all_pages.extend(p)
+        return all_pages
+    return pages
+
+async def process(cfg: Config) -> int:
+    headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "*/*"}
+    async with httpx.AsyncClient(headers=headers) as client:
+        all_pages = await gather_pages_from_sitemap(cfg, client)
+        if not all_pages:
+            print("[ERROR] No pages found from sitemap.")
+            return 2
+
+        if cfg.page_limit > 0:
+            all_pages = all_pages[: cfg.page_limit]
+
+        broken_total = 0
+
+        for page_url in all_pages:
+            print(f"\n[PAGE] {page_url}")
+            html, status, final = await fetch_text(client, page_url)
+            if not html:
+                print(f"  [WARN] Failed to fetch page (status={status}) -> {final}")
+                continue
+
+            css_urls, js_urls = extract_assets_from_html(html, final or page_url)
+            assets = list(sorted(set(css_urls) | set(js_urls)))
+
+            # Classify + normalize/dedupe already done
+            classified = [(u, classify_asset(u)) for u in assets]
+
+            if cfg.asset_limit > 0:
+                classified = classified[: cfg.asset_limit]
+            assets_to_check = [u for (u, _) in classified]
+
+            broken_for_page: List[Tuple[str, int, str]] = []
+
+            # Process in batches of batch_size to mimic SplitInBatches
+            for batch in chunked(assets_to_check, cfg.batch_size):
+                # Check statuses concurrently within the batch
+                results = await check_assets(batch, cfg.concurrency, client)
+                for orig, status_code, final_url in results:
+                    if status_code != 200:
+                        broken_for_page.append((orig, status_code, final_url))
+                        print(f"  [BROKEN] {status_code} {orig} -> {final_url}")
+                    else:
+                        print(f"  [OK] {status_code} {orig}")
+                # Wait between batches
+                await asyncio.sleep(cfg.delay_seconds)
+
+            broken_total += len(broken_for_page)
+
+            if broken_for_page:
+                # Slack alert formatting
+                lines = [
+                    f":rotating_light: Broken assets detected for *{cfg.site}*",
+                    f"Page: {page_url}",
+                    "Issues:"
+                ]
+                for (orig, status_code, final_url) in broken_for_page:
+                    lines.append(f"• `{status_code}` {orig} -> {final_url}")
+                text = "\n".join(lines)
+
+                webhook = os.getenv("SLACK_WEBHOOK_URL", "").strip()
+                if webhook:
+                    try:
+                        await send_slack_alert(webhook, text)
+                        print("  [SLACK] Alert sent.")
+                    except Exception as e:
+                        print(f"  [SLACK] Failed to send alert: {e}")
+                else:
+                    print("  [SLACK] Skipped (no SLACK_WEBHOOK_URL set).")
+
+        print(f"\n[SUMMARY] Broken assets total: {broken_total}")
+        return 0 if broken_total == 0 else 1
+
+def parse_args(argv: Optional[List[str]] = None) -> Config:
+    p = argparse.ArgumentParser(description="Check CSS/JS assets from a site's sitemap pages.")
+    p.add_argument("--site", required=True, help="Base site URL (e.g., https://example.com/)")
+    p.add_argument("--page-limit", type=int, default=1, help="Limit number of pages to process")
+    p.add_argument("--asset-limit", type=int, default=3, help="Limit number of assets per page")
+    p.add_argument("--delay-seconds", type=float, default=2.0, help="Delay between asset batches (seconds)")
+    p.add_argument("--concurrency", type=int, default=5, help="Concurrent asset checks within a batch")
+    p.add_argument("--batch-size", type=int, default=1, help="Asset batch size (mirrors SplitInBatches)")
+    p.add_argument("--sitemap-path", type=str, default=None, help="Override sitemap path (e.g., /page-sitemap.xml)")
+    args = p.parse_args(argv)
+
+    return Config(
+        site=args.site,
+        page_limit=args.page_limit,
+        asset_limit=args.asset_limit,
+        delay_seconds=args.delay_seconds,
+        concurrency=args.concurrency,
+        batch_size=args.batch_size,
+        sitemap_path=args.sitemap_path,
+    )
+
+def main():
+    cfg = parse_args()
+    # Normalize site to ensure it has scheme and trailing slash behavior is fine
+    if not urlparse(cfg.site).scheme:
+        print("[ERROR] Please include scheme (e.g., https://) in --site", file=sys.stderr)
+        sys.exit(2)
+    try:
+        exit_code = asyncio.run(process(cfg))
+        sys.exit(exit_code)
+    except KeyboardInterrupt:
+        print("\n[INFO] Interrupted by user.")
+        sys.exit(130)
+    except Exception:
+        traceback.print_exc()
+        sys.exit(2)
+
+if __name__ == "__main__":
+    main()
