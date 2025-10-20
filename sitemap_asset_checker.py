@@ -265,6 +265,7 @@ async def gather_pages_from_sitemap(cfg: Config, client: httpx.AsyncClient) -> L
     return filtered
 
 async def process(cfg: Config) -> int:
+    start_time = time.time()
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "*/*"}
     async with httpx.AsyncClient(headers=headers) as client:
         all_pages = await gather_pages_from_sitemap(cfg, client)
@@ -276,6 +277,7 @@ async def process(cfg: Config) -> int:
             all_pages = all_pages[: cfg.page_limit]
 
         broken_total = 0
+        total_assets_checked = 0
 
         for page_url in all_pages:
             print(f"\n[PAGE] {page_url}")
@@ -300,6 +302,7 @@ async def process(cfg: Config) -> int:
             for batch in chunked(assets_to_check, cfg.batch_size):
                 # Check statuses concurrently within the batch
                 results = await check_assets(batch, cfg.concurrency, client)
+                total_assets_checked += len(results)
                 for orig, status_code, final_url in results:
                     if status_code != 200:
                         broken_for_page.append((orig, status_code, final_url))
@@ -332,7 +335,17 @@ async def process(cfg: Config) -> int:
                 else:
                     print("  [SLACK] Skipped (no SLACK_WEBHOOK_URL set).")
 
-        print(f"\n[SUMMARY] Broken assets total: {broken_total}")
+        elapsed_time = time.time() - start_time
+        minutes = int(elapsed_time // 60)
+        seconds = int(elapsed_time % 60)
+        
+        print(f"\n{'='*60}")
+        print(f"[SUMMARY]")
+        print(f"  Pages checked: {len(all_pages)}")
+        print(f"  Assets checked: {total_assets_checked}")
+        print(f"  Broken assets: {broken_total}")
+        print(f"  Time elapsed: {minutes}m {seconds}s ({elapsed_time:.2f}s)")
+        print(f"{'='*60}")
         return 0 if broken_total == 0 else 1
 
 def parse_args(argv: Optional[List[str]] = None) -> Config:
