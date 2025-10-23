@@ -2,19 +2,21 @@
 """
 Sitemap CSS/JS asset checker (Python version of your n8n flow)
 
-Flow (mirrors your nodes):
+Flow:
 1) Manual trigger via CLI.
-2) Set website URL (--site).
+2) Set website URL (--site) or CSV file (--sites-csv).
 3) Fetch XML sitemap (handles both page sitemap and index sitemap).
-4) Parse XML -> JSON-like Python structures.
+4) Parse XML -> filter HTML pages (skip images, PDFs, etc.).
 5) Extract page URLs.
 6) Limit page count (--page-limit).
-7) Loop over pages (batch size 1 by default to mirror SplitInBatches).
+7) Loop over pages (batch size 20 by default).
 8) Fetch HTML of each page.
 9) Extract CSS/JS links with CSS selectors.
 10) Normalize/deduplicate/classify assets.
 11) Limit asset count (--asset-limit).
 12) Check HTTP status of each asset (HEAD with GET fallback).
+    - OPTIMIZED: Caches results per domain to avoid re-checking global assets
+      (e.g., Google Tag Manager checked once, not on every page)
 13) Wait between batches (--delay-seconds) to avoid overloading servers.
 14) Filter to non-200s (e.g., 404).
 15) Send Slack alert if broken assets found (via webhook).
@@ -285,8 +287,16 @@ async def process(cfg: Config) -> int:
         if cfg.page_limit > 0:
             all_pages = all_pages[: cfg.page_limit]
 
+        print(f"[INFO] Asset caching enabled - global assets (GTM, Analytics, etc.) checked only once per domain")
+        
         broken_total = 0
         total_assets_checked = 0
+        
+        # Asset cache: URL -> (status_code, final_url)
+        # Prevents duplicate checks of global assets (Google Tag Manager, Analytics, etc.)
+        asset_cache: dict[str, Tuple[int, str]] = {}
+        unique_assets_checked = 0
+        cached_hits = 0
 
         for page_url in all_pages:
             print(f"\n[PAGE] {page_url}")
@@ -309,17 +319,42 @@ async def process(cfg: Config) -> int:
 
             # Process in batches of batch_size to mimic SplitInBatches
             for batch in chunked(assets_to_check, cfg.batch_size):
-                # Check statuses concurrently within the batch
-                results = await check_assets(batch, cfg.concurrency, client)
-                total_assets_checked += len(results)
-                for orig, status_code, final_url in results:
-                    if status_code != 200:
-                        broken_for_page.append((orig, status_code, final_url))
-                        print(f"  [BROKEN] {status_code} {orig} -> {final_url}")
+                # Separate cached vs new assets
+                assets_to_fetch = []
+                for asset_url in batch:
+                    if asset_url in asset_cache:
+                        # Use cached result
+                        cached_hits += 1
+                        status_code, final_url = asset_cache[asset_url]
+                        if status_code != 200:
+                            broken_for_page.append((asset_url, status_code, final_url))
+                            print(f"  [BROKEN-CACHED] {status_code} {asset_url}")
+                        else:
+                            print(f"  [OK-CACHED] {status_code} {asset_url}")
                     else:
-                        print(f"  [OK] {status_code} {orig}")
-                # Wait between batches
-                await asyncio.sleep(cfg.delay_seconds)
+                        assets_to_fetch.append(asset_url)
+                
+                # Only fetch assets not in cache
+                if assets_to_fetch:
+                    results = await check_assets(assets_to_fetch, cfg.concurrency, client)
+                    unique_assets_checked += len(results)
+                    total_assets_checked += len(results)
+                    
+                    for orig, status_code, final_url in results:
+                        # Cache the result
+                        asset_cache[orig] = (status_code, final_url)
+                        
+                        if status_code != 200:
+                            broken_for_page.append((orig, status_code, final_url))
+                            print(f"  [BROKEN] {status_code} {orig} -> {final_url}")
+                        else:
+                            print(f"  [OK] {status_code} {orig}")
+                    
+                    # Wait between batches (only when we actually fetched new assets)
+                    await asyncio.sleep(cfg.delay_seconds)
+                else:
+                    # All assets were cached, just count them
+                    total_assets_checked += len(batch)
 
             broken_total += len(broken_for_page)
 
@@ -348,11 +383,15 @@ async def process(cfg: Config) -> int:
         minutes = int(elapsed_time // 60)
         seconds = int(elapsed_time % 60)
         
+        cache_efficiency = (cached_hits / total_assets_checked * 100) if total_assets_checked > 0 else 0
+        
         print(f"\n{'='*60}")
         print(f"[SUMMARY]")
         print(f"  Pages checked: {len(all_pages)}")
-        print(f"  Assets checked: {total_assets_checked}")
-        print(f"  Broken assets: {broken_total}")
+        print(f"  Total asset references: {total_assets_checked}")
+        print(f"  Unique assets checked: {unique_assets_checked}")
+        print(f"  Cache hits: {cached_hits} ({cache_efficiency:.1f}% cached)")
+        print(f"  Broken assets found: {broken_total}")
         print(f"  Time elapsed: {minutes}m {seconds}s ({elapsed_time:.2f}s)")
         print(f"{'='*60}")
         return 0 if broken_total == 0 else 1
