@@ -14,12 +14,12 @@ Flow:
 9) Extract CSS/JS links with CSS selectors.
 10) Normalize/deduplicate/classify assets.
 11) Limit asset count (--asset-limit).
-12) Check HTTP status of each asset (HEAD with GET fallback).
+12) Filter out tracking/analytics scripts (GTM, GA, etc.) - they don't affect layout.
+13) Check HTTP status of layout-critical assets (HEAD with GET fallback).
     - OPTIMIZED: Caches results per domain to avoid re-checking global assets
-      (e.g., Google Tag Manager checked once, not on every page)
-13) Wait between batches (--delay-seconds) to avoid overloading servers.
-14) Filter to non-200s (e.g., 404).
-15) Send Slack alert if broken assets found (via webhook).
+14) Wait between batches (--delay-seconds) to avoid overloading servers.
+15) Filter to non-200s (e.g., 404).
+16) Send Slack alert if broken assets found (via webhook).
 
 Usage:
   # Check a single site (default: unlimited pages/assets, batch_size=20):
@@ -207,6 +207,33 @@ def extract_assets_from_html(html: str, base_url: str) -> Tuple[Set[str], Set[st
 
     return css, js
 
+def is_tracking_script(url: str) -> bool:
+    """
+    Identify tracking/analytics scripts that don't affect layout.
+    These are safe to ignore as they don't impact visual appearance.
+    """
+    tracking_domains = (
+        'googletagmanager.com',
+        'google-analytics.com',
+        'googleadservices.com',
+        'doubleclick.net',
+        'facebook.net',
+        'facebook.com/tr',
+        'connect.facebook.net',
+        'analytics.tiktok.com',
+        'bat.bing.com',
+        'analytics.twitter.com',
+        'static.hotjar.com',
+        'script.hotjar.com',
+        'clarity.ms',
+        'segment.com',
+        'mixpanel.com',
+        'amplitude.com',
+        'fullstory.com',
+    )
+    url_lower = url.lower()
+    return any(domain in url_lower for domain in tracking_domains)
+
 def classify_asset(url: str) -> str:
     path = urlparse(url).path.lower()
     if path.endswith(".css"):
@@ -287,10 +314,12 @@ async def process(cfg: Config) -> int:
         if cfg.page_limit > 0:
             all_pages = all_pages[: cfg.page_limit]
 
-        print(f"[INFO] Asset caching enabled - global assets (GTM, Analytics, etc.) checked only once per domain")
+        print(f"[INFO] Asset caching enabled - global assets checked only once per domain")
+        print(f"[INFO] Skipping tracking/analytics scripts (GTM, GA, etc.) - only checking layout-critical assets")
         
         broken_total = 0
         total_assets_checked = 0
+        total_assets_skipped = 0
         
         # Asset cache: URL -> (status_code, final_url)
         # Prevents duplicate checks of global assets (Google Tag Manager, Analytics, etc.)
@@ -311,9 +340,18 @@ async def process(cfg: Config) -> int:
             # Classify + normalize/dedupe already done
             classified = [(u, classify_asset(u)) for u in assets]
 
+            # Filter out tracking/analytics scripts (don't affect layout)
+            layout_critical = []
+            for url, asset_type in classified:
+                if is_tracking_script(url):
+                    total_assets_skipped += 1
+                    print(f"  [SKIP-TRACKING] {url}")
+                else:
+                    layout_critical.append((url, asset_type))
+            
             if cfg.asset_limit > 0:
-                classified = classified[: cfg.asset_limit]
-            assets_to_check = [u for (u, _) in classified]
+                layout_critical = layout_critical[: cfg.asset_limit]
+            assets_to_check = [u for (u, _) in layout_critical]
 
             broken_for_page: List[Tuple[str, int, str]] = []
 
@@ -388,7 +426,8 @@ async def process(cfg: Config) -> int:
         print(f"\n{'='*60}")
         print(f"[SUMMARY]")
         print(f"  Pages checked: {len(all_pages)}")
-        print(f"  Total asset references: {total_assets_checked}")
+        print(f"  Tracking scripts skipped: {total_assets_skipped} (GTM, GA, etc.)")
+        print(f"  Layout-critical assets: {total_assets_checked}")
         print(f"  Unique assets checked: {unique_assets_checked}")
         print(f"  Cache hits: {cached_hits} ({cache_efficiency:.1f}% cached)")
         print(f"  Broken assets found: {broken_total}")

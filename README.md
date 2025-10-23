@@ -4,8 +4,9 @@ Check CSS and JS assets across your websites for 404 errors and broken links.
 
 ## Features
 - ✅ Checks ALL pages from sitemap (auto-filters out images, PDFs, etc.)
-- ✅ Checks ALL CSS/JS assets per page (unlimited by default)
-- ✅ **Smart asset caching** - Global assets (GTM, Analytics, etc.) checked only once per domain
+- ✅ **Focuses on layout-critical assets** - Skips tracking/analytics (GTM, GA, Facebook Pixel, etc.)
+- ✅ Checks CSS and functional JavaScript that affect website appearance
+- ✅ **Smart asset caching** - Global assets checked only once per domain
 - ✅ **CSV support** - Check multiple websites at once
 - ✅ Fast batch processing (20 assets per batch by default)
 - ✅ Respectful rate limiting with configurable delays
@@ -72,25 +73,51 @@ The CSV file should have these columns:
 
 See `websites.example.csv` for a template.
 
+## What Gets Checked vs Skipped
+
+### ✅ **Checked (Layout-Critical Assets):**
+- CSS files (stylesheets)
+- JavaScript files (functionality, sliders, forms, etc.)
+- Theme assets
+- Plugin assets
+- Custom scripts
+
+### ⏭️ **Skipped (Tracking/Analytics - Don't Affect Layout):**
+- Google Tag Manager
+- Google Analytics
+- Facebook Pixel
+- TikTok Analytics
+- Hotjar
+- Microsoft Clarity
+- Other tracking scripts
+
+**Why skip tracking scripts?** 
+- They don't affect website appearance or layout
+- Network timeouts on tracking scripts are common (bot detection)
+- Broken tracking doesn't break your site visually
+- Focus on what actually impacts user experience
+
 ## Performance Optimization
 
 The script uses **smart asset caching** to dramatically improve performance:
 
-- **Global assets** (Google Tag Manager, Analytics, jQuery CDN, etc.) appear on every page
+- **Global assets** (jQuery CDN, common libraries, etc.) appear on every page
 - Instead of checking them 50+ times, they're **checked once and cached**
+- **Tracking scripts are skipped entirely** - even faster!
 - Results in **90-95% faster execution** for typical websites
 
 **Example:** For a site with 58 pages:
-- Without caching: 1807 asset checks, 10 minutes
-- With caching: ~150 unique assets, ~30-60 seconds ⚡
+- Without optimization: 1807 asset checks, 10 minutes
+- With caching + filtering: ~100 unique layout assets, ~20-30 seconds ⚡
 
-The summary shows cache efficiency:
+The summary shows what was done:
 ```
 [SUMMARY]
   Pages checked: 58
-  Total asset references: 1807
-  Unique assets checked: 147
-  Cache hits: 1660 (91.9% cached)  ← 90%+ cache hit rate is normal!
-  Broken assets found: 1
-  Time elapsed: 0m 42s
+  Tracking scripts skipped: 116 (GTM, GA, etc.)
+  Layout-critical assets: 147
+  Unique assets checked: 98
+  Cache hits: 49 (33.3% cached)
+  Broken assets found: 2
+  Time elapsed: 0m 28s
 ```
