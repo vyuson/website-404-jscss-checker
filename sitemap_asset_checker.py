@@ -20,14 +20,22 @@ Flow (mirrors your nodes):
 15) Send Slack alert if broken assets found (via webhook).
 
 Usage:
-  # Check full site (default: unlimited pages/assets, batch_size=20):
+  # Check a single site (default: unlimited pages/assets, batch_size=20):
   python sitemap_asset_checker.py --site https://christmaslighthanging.ca/
+  
+  # Check multiple sites from CSV file:
+  python sitemap_asset_checker.py --sites-csv websites.csv
   
   # For testing, limit to first few pages:
   python sitemap_asset_checker.py --site https://christmaslighthanging.ca/ --page-limit 5
   
   # Adjust rate limiting (lower batch-size or increase delay if getting rate-limited):
-  python sitemap_asset_checker.py --site https://christmaslighthanging.ca/ --batch-size 10 --delay-seconds 3
+  python sitemap_asset_checker.py --sites-csv websites.csv --batch-size 10 --delay-seconds 3
+  
+CSV Format (websites.csv):
+  website_url,sitemap_path
+  https://example.com/,
+  https://anothersite.com/,/page-sitemap.xml
 
 Env:
   SLACK_WEBHOOK_URL=... (optional; if set, alerts go to Slack)
@@ -38,6 +46,7 @@ Install:
 
 from __future__ import annotations
 import asyncio
+import csv
 import json
 import os
 import sys
@@ -348,9 +357,31 @@ async def process(cfg: Config) -> int:
         print(f"{'='*60}")
         return 0 if broken_total == 0 else 1
 
-def parse_args(argv: Optional[List[str]] = None) -> Config:
+def read_sites_from_csv(csv_path: str) -> List[Tuple[str, Optional[str]]]:
+    """Read websites from CSV file. Returns list of (url, sitemap_path) tuples."""
+    sites = []
+    try:
+        with open(csv_path, 'r', encoding='utf-8') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                url = row.get('website_url', '').strip()
+                sitemap = row.get('sitemap_path', '').strip() or None
+                if url:
+                    sites.append((url, sitemap))
+        print(f"[INFO] Loaded {len(sites)} websites from {csv_path}")
+        return sites
+    except FileNotFoundError:
+        print(f"[ERROR] CSV file not found: {csv_path}", file=sys.stderr)
+        sys.exit(2)
+    except Exception as e:
+        print(f"[ERROR] Failed to read CSV: {e}", file=sys.stderr)
+        traceback.print_exc()
+        sys.exit(2)
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Check CSS/JS assets from a site's sitemap pages.")
-    p.add_argument("--site", required=True, help="Base site URL (e.g., https://example.com/)")
+    p.add_argument("--site", required=False, help="Base site URL (e.g., https://example.com/)")
+    p.add_argument("--sites-csv", type=str, help="Path to CSV file with multiple sites (columns: website_url, sitemap_path)")
     p.add_argument("--page-limit", type=int, default=0, help="Limit number of pages to process (0 = unlimited)")
     p.add_argument("--asset-limit", type=int, default=0, help="Limit number of assets per page (0 = unlimited)")
     p.add_argument("--delay-seconds", type=float, default=2.0, help="Delay between asset batches (seconds)")
@@ -358,32 +389,113 @@ def parse_args(argv: Optional[List[str]] = None) -> Config:
     p.add_argument("--batch-size", type=int, default=20, help="Asset batch size - checks this many assets before delay")
     p.add_argument("--sitemap-path", type=str, default=None, help="Override sitemap path (e.g., /page-sitemap.xml)")
     args = p.parse_args(argv)
-
-    return Config(
-        site=args.site,
-        page_limit=args.page_limit,
-        asset_limit=args.asset_limit,
-        delay_seconds=args.delay_seconds,
-        concurrency=args.concurrency,
-        batch_size=args.batch_size,
-        sitemap_path=args.sitemap_path,
-    )
+    return args
 
 def main():
-    cfg = parse_args()
-    # Normalize site to ensure it has scheme and trailing slash behavior is fine
-    if not urlparse(cfg.site).scheme:
-        print("[ERROR] Please include scheme (e.g., https://) in --site", file=sys.stderr)
-        sys.exit(2)
-    try:
-        exit_code = asyncio.run(process(cfg))
-        sys.exit(exit_code)
-    except KeyboardInterrupt:
-        print("\n[INFO] Interrupted by user.")
-        sys.exit(130)
-    except Exception:
-        traceback.print_exc()
-        sys.exit(2)
+    args = parse_args()
+    
+    # Determine if single site or multiple from CSV
+    if args.sites_csv:
+        # Multi-site mode
+        sites = read_sites_from_csv(args.sites_csv)
+        if not sites:
+            print("[ERROR] No valid sites found in CSV file", file=sys.stderr)
+            sys.exit(2)
+        
+        print(f"\n[INFO] Starting check for {len(sites)} websites...\n")
+        
+        overall_start = time.time()
+        all_results = []
+        
+        for idx, (site_url, sitemap_path) in enumerate(sites, 1):
+            print(f"\n{'='*70}")
+            print(f"[SITE {idx}/{len(sites)}] {site_url}")
+            print(f"{'='*70}")
+            
+            # Use sitemap_path from CSV if provided, otherwise use CLI arg
+            final_sitemap_path = sitemap_path or args.sitemap_path
+            
+            cfg = Config(
+                site=site_url,
+                page_limit=args.page_limit,
+                asset_limit=args.asset_limit,
+                delay_seconds=args.delay_seconds,
+                concurrency=args.concurrency,
+                batch_size=args.batch_size,
+                sitemap_path=final_sitemap_path,
+            )
+            
+            # Validate URL
+            if not urlparse(cfg.site).scheme:
+                print(f"[ERROR] Invalid URL (missing scheme): {site_url}", file=sys.stderr)
+                all_results.append((site_url, 2))
+                continue
+            
+            try:
+                exit_code = asyncio.run(process(cfg))
+                all_results.append((site_url, exit_code))
+            except KeyboardInterrupt:
+                print("\n[INFO] Interrupted by user.")
+                sys.exit(130)
+            except Exception as e:
+                print(f"[ERROR] Failed to process {site_url}: {e}")
+                all_results.append((site_url, 2))
+                traceback.print_exc()
+        
+        # Final summary for all sites
+        overall_time = time.time() - overall_start
+        minutes = int(overall_time // 60)
+        seconds = int(overall_time % 60)
+        
+        print(f"\n{'='*70}")
+        print(f"[OVERALL SUMMARY - ALL SITES]")
+        print(f"  Total websites checked: {len(sites)}")
+        print(f"  ✓ Clean (no broken assets): {sum(1 for _, code in all_results if code == 0)}")
+        print(f"  ⚠ With broken assets: {sum(1 for _, code in all_results if code == 1)}")
+        print(f"  ✗ Failed to check: {sum(1 for _, code in all_results if code == 2)}")
+        print(f"  Total time: {minutes}m {seconds}s ({overall_time:.2f}s)")
+        print(f"{'='*70}")
+        
+        # List sites with issues
+        broken_sites = [(url, code) for url, code in all_results if code != 0]
+        if broken_sites:
+            print(f"\n[SITES WITH ISSUES]")
+            for url, code in broken_sites:
+                status = "Failed to check" if code == 2 else "Has broken assets"
+                print(f"  • {url} - {status}")
+        
+        sys.exit(0 if all(code == 0 for _, code in all_results) else 1)
+    
+    else:
+        # Single site mode (existing behavior)
+        if not args.site:
+            print("[ERROR] Either --site or --sites-csv is required", file=sys.stderr)
+            sys.exit(2)
+        
+        cfg = Config(
+            site=args.site,
+            page_limit=args.page_limit,
+            asset_limit=args.asset_limit,
+            delay_seconds=args.delay_seconds,
+            concurrency=args.concurrency,
+            batch_size=args.batch_size,
+            sitemap_path=args.sitemap_path,
+        )
+        
+        # Normalize site to ensure it has scheme
+        if not urlparse(cfg.site).scheme:
+            print("[ERROR] Please include scheme (e.g., https://) in --site", file=sys.stderr)
+            sys.exit(2)
+        
+        try:
+            exit_code = asyncio.run(process(cfg))
+            sys.exit(exit_code)
+        except KeyboardInterrupt:
+            print("\n[INFO] Interrupted by user.")
+            sys.exit(130)
+        except Exception:
+            traceback.print_exc()
+            sys.exit(2)
 
 if __name__ == "__main__":
     main()
