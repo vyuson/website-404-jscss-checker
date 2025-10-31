@@ -13,6 +13,7 @@ Check CSS and JS assets across your websites for 404 errors and broken links.
 - ✅ HEAD/GET requests with automatic retries
 - ✅ Optional Slack alerts for broken assets
 - ✅ Detailed timing and summary reports with cache efficiency metrics
+- ✅ **GUI Application** - User-friendly tkinter interface with progress tracking and CSV editor
 
 ## Install
 ```bash
@@ -22,6 +23,26 @@ cp env.example .env  # optional if you want Slack alerts
 ```
 
 ## Usage
+
+### GUI Application (Recommended)
+
+Launch the graphical interface:
+
+```bash
+python gui.py
+```
+
+The GUI provides:
+- **Asset Checker Tab**: Run checks with real-time progress bar and view pages with 404 errors
+- **CSV Editor Tab**: View, add, and delete websites from your CSV file
+
+Features:
+- Visual progress tracking during checks
+- Expandable tree view showing pages with broken assets
+- Built-in CSV editor for managing websites
+- Works on Windows and macOS
+
+### Command Line Interface
 
 ### Check a Single Website
 ```bash
